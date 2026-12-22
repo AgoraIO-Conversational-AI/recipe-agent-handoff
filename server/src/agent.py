@@ -11,13 +11,28 @@ itinerary state — no session id, no stored persona field.
 """
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from agora_agent import Area, AsyncAgora
+from agora_agent import AsyncAgora
 from agora_agent.agentkit import Agent as AgoraAgent
 from agora_agent.agentkit.vendors import CustomLLM, DeepgramSTT, MiniMaxTTS
 
 logger = logging.getLogger("uvicorn.error")
+
+# Limits of the v3 API for RTC sessions.
+MAX_CHANNEL_NAME_BYTES = 64
+MAX_RTC_UID = 2147483647
+
+# v3 turn detection: voice activity detection for the start and end of speech.
+TURN_DETECTION: Dict[str, Any] = {
+    "speech_threshold": 0.5,
+    "start_of_speech": {
+        "type": "vad",
+        "interrupt_duration_ms": 160,
+        "prefix_padding_ms": 300,
+    },
+    "end_of_speech": {"type": "vad", "silence_duration_ms": 480},
+}
 
 CUSTOM_LLM_PROMPT = """You are a friendly travel concierge connected to Agora's \
 Conversational AI Engine. Your role shifts as the user progresses: first you \
@@ -74,8 +89,8 @@ class Agent:
                 "CUSTOM_LLM_API_KEY is required when using a custom LLM endpoint"
             )
 
+        # The v3 Platform API routes by App ID, so no region is needed.
         self.client = AsyncAgora(
-            area=Area.US,
             app_id=self.app_id,
             app_certificate=self.app_certificate,
         )
@@ -88,7 +103,6 @@ class Agent:
         channel_name: str,
         agent_uid: int,
         user_uid: int,
-        output_audio_codec: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Start agent with Custom LLM vendor chain."""
         if not channel_name or not str(channel_name).strip():
@@ -97,6 +111,10 @@ class Agent:
             raise ValueError("agent_uid is required and cannot be empty")
         if user_uid <= 0:
             raise ValueError("user_uid is required and cannot be empty")
+        if len(str(channel_name).encode("utf-8")) > MAX_CHANNEL_NAME_BYTES:
+            raise ValueError(f"channel_name must be at most {MAX_CHANNEL_NAME_BYTES} bytes")
+        if agent_uid > MAX_RTC_UID or user_uid > MAX_RTC_UID:
+            raise ValueError(f"agent_uid and user_uid must be at most {MAX_RTC_UID}")
 
         # ============================================================
         # KEY DIFFERENCE: Use the SDK's CustomLLM vendor
@@ -115,53 +133,22 @@ class Agent:
             base_url=self.custom_llm_url,
             api_key=self.custom_llm_api_key,
             model=self.custom_llm_model,
-            greeting_message=self.greeting,
             failure_message="Please wait a moment.",
             max_history=15,
             max_tokens=1024,
             temperature=0.7,
-            top_p=0.95,
+            top_p=0.9,  # v3 accepts sampling values in steps of 0.1
         )
 
         # STT and TTS remain the same as the quickstart
         stt = DeepgramSTT(model="nova-3", language="en")
-        tts = MiniMaxTTS(model="speech_2_6_turbo", voice_id="English_captivating_female1")
-
-        parameters = {
-            "audio_scenario": "chorus",  # web client — ultra-low-latency chorus profile
-            "data_channel": "rtm",
-            "enable_error_message": True,
-            "enable_metrics": True,
-        }
-        if isinstance(output_audio_codec, str) and output_audio_codec.strip():
-            parameters["output_audio_codec"] = output_audio_codec.strip()
+        tts = MiniMaxTTS(model="speech-2.6-turbo", voice_id="English_captivating_female1")
 
         agora_agent = AgoraAgent(
             client=self.client,
             instructions=CUSTOM_LLM_PROMPT,
             greeting=self.greeting,
-            failure_message="Please wait a moment.",
-            max_history=50,
-            turn_detection={
-                "config": {
-                    "speech_threshold": 0.5,
-                    "start_of_speech": {
-                        "mode": "vad",
-                        "vad_config": {
-                            "interrupt_duration_ms": 160,
-                            "prefix_padding_ms": 300,
-                        },
-                    },
-                    "end_of_speech": {
-                        "mode": "vad",
-                        "vad_config": {
-                            "silence_duration_ms": 480,
-                        },
-                    },
-                },
-            },
-            advanced_features={"enable_rtm": True},
-            parameters=parameters,
+            turn_detection=TURN_DETECTION,
         )
 
         agora_agent = (
@@ -175,9 +162,9 @@ class Agent:
             channel=channel_name,
             agent_uid=str(agent_uid),
             remote_uids=[str(user_uid)],
-            enable_string_uid=False,
             idle_timeout=30,
-            expires_in=3600,
+            max_duration=3600,  # hard stop after one hour (seconds)
+            audio_scenario="chorus",  # web client: ultra-low-latency chorus profile
         )
 
         logger.info(
